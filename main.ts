@@ -373,6 +373,8 @@ function solveBP(p, seed, workBudget, scratch) {
     const rowFree = new Int32Array(H).fill(W);
     const colFree = new Int32Array(W).fill(H);
     let fixedCount = 0, ok = true;
+    const deduced = []; // cells fixed by exact propagation, cleared whenever a decimated cell is unfixed
+    const exactGrid = new Int8Array(N);
     const damp = cfg.damp;
     const batch = cfg.batch;
     const jitter = cfg.jitter;
@@ -448,6 +450,32 @@ function solveBP(p, seed, workBudget, scratch) {
         fixed[i] = -1; fixConf[i] = 0; fixedCount--;
         rowFree[(i / W) | 0]++; colFree[i % W]++;
       }
+      // deductions were consequences of the fixed set: clear them all
+      for (const i of deduced) {
+        if (fixed[i] < 0) continue;
+        fixed[i] = -1; fixConf[i] = 0; fixedCount--;
+        rowFree[(i / W) | 0]++; colFree[i % W]++;
+      }
+      deduced.length = 0;
+    }
+
+    // Exact propagation from the current fixed set: line-solve to a fixed
+    // point; merge deductions into `fixed`. Returns 'ok' | 'contradiction' | 'solved'.
+    function propagate() {
+      for (let i = 0; i < N; i++) exactGrid[i] = fixed[i] === 1 ? FILLED : fixed[i] === 0 ? EMPTY : UNKNOWN;
+      const r = lineSolve(p, exactGrid, 4000, scratch);
+      work += r.work * 1500;
+      if (r.status === 'contradiction') return 'contradiction';
+      for (let i = 0; i < N; i++) {
+        if (fixed[i] < 0 && exactGrid[i] !== UNKNOWN) {
+          fixed[i] = exactGrid[i] === FILLED ? 1 : 0;
+          fixConf[i] = 0.5;
+          fixedCount++;
+          rowFree[(i / W) | 0]--; colFree[i % W]--;
+          deduced.push(i);
+        }
+      }
+      return r.status === 'solved' ? 'solved' : 'ok';
     }
 
     function unfixLeastConfident(count) {
@@ -519,6 +547,17 @@ function solveBP(p, seed, workBudget, scratch) {
         fixConf[i] = Math.abs(bel[i] - 0.5);
         fixedCount++;
         rowFree[(i / W) | 0]--; colFree[i % W]--;
+      }
+      const pr = propagate();
+      if (pr === 'solved') {
+        const grid = new Int8Array(N);
+        for (let i = 0; i < N; i++) grid[i] = fixed[i] === 1 ? FILLED : EMPTY;
+        if (verifyGrid(p, grid)) return { grid, belief: bel };
+        ok = false; break;
+      }
+      if (pr === 'contradiction') {
+        if (++unfixRounds > 40) { ok = false; break; }
+        unfixLeastConfident(Math.max(10, (fixedCount * 0.07) | 0));
       }
     }
     // attempt failed: loop retries with smaller batches while budget remains
